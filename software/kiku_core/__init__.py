@@ -18,8 +18,22 @@ from .engine import (
     MockLLMProvider,
     OpenAICompatProvider,
 )
+from .lifecycle import NightSleepEngine, ProjectReadOnlyIngestor, SleepReport
 from .memory import MemoryStore, VectorScorer
+from .ontology import (
+    AttributeRule,
+    OntologyLink,
+    OntologyQueryTools,
+    OntologyRegistry,
+    UpperEntityKind,
+    UpperLinkKind,
+    default_kiku_ontology,
+)
 from .persona import ContextAssembler
+from .router import DailyBudgetBreaker, ModelRouter, ModelTier, RoutingDecision
+from .session import ActiveConversationThread, split_spoken_and_visual
+from .storage import JournalEntry, KikuStorageLayout
+from .vasya import TaskPassport, TaskStatus, VasyaOrchestrator
 
 __all__ = [
     "ActuatorKind",
@@ -33,7 +47,28 @@ __all__ = [
     "ControlPlane",
     "MemoryStore",
     "VectorScorer",
+    "AttributeRule",
+    "OntologyLink",
+    "OntologyRegistry",
+    "OntologyQueryTools",
+    "UpperEntityKind",
+    "UpperLinkKind",
+    "default_kiku_ontology",
+    "KikuStorageLayout",
+    "JournalEntry",
     "ContextAssembler",
+    "DailyBudgetBreaker",
+    "ModelRouter",
+    "ModelTier",
+    "RoutingDecision",
+    "ActiveConversationThread",
+    "split_spoken_and_visual",
+    "TaskPassport",
+    "TaskStatus",
+    "VasyaOrchestrator",
+    "ProjectReadOnlyIngestor",
+    "NightSleepEngine",
+    "SleepReport",
     "KikuDialogEngine",
     "LLMProvider",
     "MockLLMProvider",

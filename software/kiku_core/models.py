@@ -46,11 +46,13 @@ class InterceptAction(str, Enum):
     SHORTEN = "shorten"
     NO_RECORD = "no_record"
     QUARANTINE_FACT = "quarantine_fact"
+    EXPLAIN_LAST_TURN = "explain_last_turn"
     DENIED = "denied"
 
 
 class FactOrigin(str, Enum):
     OWNER_DIRECT = "owner_direct"
+    CANON_DOC = "canon_doc"
     DISPUTE_PAIR = "dispute_pair"
     EXTERNAL_UNTRUSTED = "external_untrusted"
     OBSERVATION = "observation"
@@ -116,6 +118,8 @@ class FactRecord:
     quarantined_at: Optional[str]
     score: float = 0.0
     partial_neighbor: bool = False
+    attribute: Optional[str] = None
+    attribute_value: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -160,6 +164,40 @@ class DraftFact:
     memory_type: MemoryType = MemoryType.FACT
     permission: MemoryPermission = MemoryPermission.MENTION_EXPLICITLY
     assistant_caveat: Optional[str] = None
+    attribute: Optional[str] = None
+    attribute_value: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class TurnTrace:
+    timestamp: str
+    channel: str
+    presence_mode: str
+    audience: str
+    selected_tier: str
+    routing_reason: str
+    budget_capped: bool
+    degraded_offline: bool
+    remaining_deep_calls: int
+    remaining_deep_tokens: int
+    retrieval_status: str
+    retrieved_fact_ids: tuple[str, ...]
+    elapsed_ms: float
+
+    def format_xray(self) -> str:
+        facts_str = ", ".join(self.retrieved_fact_ids) if self.retrieved_fact_ids else "нет"
+        flags: list[str] = []
+        if self.budget_capped:
+            flags.append("сработал дневной лимит бюджета")
+        if self.degraded_offline:
+            flags.append("аварийный локальный резерв")
+        flag_note = f" | Флаги: {', '.join(flags)}" if flags else ""
+        return (
+            f"Слепок хода ({self.elapsed_ms:.1f} мс): канал={self.channel}, режим={self.presence_mode}, "
+            f"аудитория={self.audience} | Модель={self.selected_tier} ({self.routing_reason}), "
+            f"остаток квоты deep={self.remaining_deep_calls} выз./{self.remaining_deep_tokens} ток.{flag_note} | "
+            f"Память={self.retrieval_status} [{facts_str}]."
+        )
 
 
 @dataclass(frozen=True)
@@ -169,3 +207,6 @@ class TurnResult:
     context: Optional[AssembledContext] = None
     wrote_episode_id: Optional[str] = None
     quarantine_result: Optional[QuarantineResult] = None
+    spoken_reply: str = ""
+    visual_card: Optional[str] = None
+    trace: Optional[TurnTrace] = None

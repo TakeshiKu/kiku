@@ -5,7 +5,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, Protocol
+from typing import TYPE_CHECKING, Optional, Protocol
 
 from .models import (
     Audience,
@@ -27,6 +27,10 @@ from .morphology import (
     extract_entity_lemmas,
     lemmatize_text,
 )
+from .ontology import OntologyRegistry, normalize_slot_name
+
+if TYPE_CHECKING:
+    from .storage import KikuStorageLayout
 
 
 class VectorScorer(Protocol):
@@ -60,10 +64,14 @@ class MemoryStore:
         self,
         db_path: str | Path,
         vector_scorer: Optional[VectorScorer] = None,
+        storage: Optional["KikuStorageLayout"] = None,
+        ontology: Optional[OntologyRegistry] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.vector_scorer = vector_scorer
+        self.storage = storage
+        self.ontology = ontology
         self.contour_version: int = 1
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
@@ -99,6 +107,9 @@ class MemoryStore:
                 episode_id TEXT NOT NULL,
                 subject TEXT NOT NULL,
                 subject_lemmas TEXT NOT NULL,
+                attribute TEXT,
+                attribute_normalized TEXT,
+                attribute_value TEXT,
                 claim_summary TEXT NOT NULL,
                 verbatim_span TEXT NOT NULL,
                 assistant_caveat TEXT,
@@ -107,6 +118,8 @@ class MemoryStore:
                 shelf TEXT NOT NULL,
                 permission TEXT NOT NULL,
                 visibility TEXT NOT NULL,
+                contour TEXT NOT NULL DEFAULT 'personal',
+                source_file TEXT,
                 valid_from TEXT NOT NULL,
                 valid_until TEXT,
                 superseded_by TEXT,
@@ -116,6 +129,7 @@ class MemoryStore:
 
             CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
                 fact_id UNINDEXED,
+                entity_attr_keys,
                 lemmas,
                 exact_codes,
                 verbatim_span,
@@ -149,6 +163,19 @@ class MemoryStore:
                 category TEXT NOT NULL,
                 details TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS ingested_sources (
+                file_path TEXT PRIMARY KEY,
+                sha256 TEXT NOT NULL,
+                ingested_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS similar_names (
+                person_a TEXT NOT NULL,
+                person_b TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (person_a, person_b)
+            );
             """
         )
         self._conn.commit()
@@ -160,18 +187,137 @@ class MemoryStore:
         visibility: Audience,
         occurred_at: Optional[datetime] = None,
         contour: str = "personal",
+        mirror_to_journal: bool = True,
     ) -> str:
         dt = occurred_at or _utc_now()
+        iso_dt = _iso(dt)
+        lday = compute_logical_day(dt)
         ep_id = f"ep_{uuid.uuid4().hex[:10]}"
         self._conn.execute(
             """
             INSERT INTO episodes (episode_id, occurred_at, logical_day, speaker, contour, visibility, verbatim_text)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (ep_id, _iso(dt), compute_logical_day(dt), speaker, contour, visibility.value, verbatim_text),
+            (ep_id, iso_dt, lday, speaker, contour, visibility.value, verbatim_text),
         )
         self._conn.commit()
+        if self.storage is not None and mirror_to_journal:
+            self.storage.append_journal_episode(
+                episode_id=ep_id,
+                occurred_at=iso_dt,
+                logical_day=lday,
+                speaker=speaker,
+                contour=contour,
+                visibility=visibility,
+                verbatim_text=verbatim_text,
+            )
         return ep_id
+
+    def rebuild_episodes_from_journal(self, *, include_work: bool = True) -> int:
+        """Restore episodes table from plain-text 7-zone JSONL journals (disposable SQLite rebuild)."""
+        if self.storage is None:
+            return 0
+        restored = 0
+        for entry in self.storage.iter_journal_entries(include_work=include_work):
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO episodes
+                (episode_id, occurred_at, logical_day, speaker, contour, visibility, verbatim_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.episode_id,
+                    entry.occurred_at,
+                    entry.logical_day,
+                    entry.speaker,
+                    entry.contour,
+                    entry.visibility,
+                    entry.verbatim_text,
+                ),
+            )
+            if cur.rowcount > 0:
+                restored += 1
+        self._conn.commit()
+        return restored
+
+    def rebuild_all_from_journal(self, *, include_work: bool = True) -> int:
+        """Full disposable SQLite rebuild: restores episodes, facts (+quarantine/delete state), autobiography, and FTS5."""
+        if self.storage is None:
+            return 0
+        restored = self.rebuild_episodes_from_journal(include_work=include_work)
+
+        # Replay fact event log deterministically
+        for ev in self.storage.iter_fact_events(include_work=include_work):
+            op = ev.get("op")
+            fid = ev.get("fact_id", "")
+            if op == "insert" and fid:
+                self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO facts (
+                        fact_id, episode_id, subject, subject_lemmas, attribute, attribute_normalized, attribute_value,
+                        claim_summary, verbatim_span, assistant_caveat, origin, memory_type, shelf, permission,
+                        visibility, contour, source_file, valid_from, valid_until, superseded_by, quarantined_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        fid,
+                        ev["episode_id"],
+                        ev["subject"],
+                        ev["subject_lemmas"],
+                        ev.get("attribute"),
+                        ev.get("attribute_normalized"),
+                        ev.get("attribute_value"),
+                        ev["claim_summary"],
+                        ev["verbatim_span"],
+                        ev.get("assistant_caveat"),
+                        ev["origin"],
+                        ev["memory_type"],
+                        ev["shelf"],
+                        ev["permission"],
+                        ev["visibility"],
+                        ev.get("contour", "personal"),
+                        ev.get("source_file"),
+                        ev["valid_from"],
+                        ev.get("valid_until"),
+                        ev.get("superseded_by"),
+                    ),
+                )
+                for old_fid in ev.get("superseded_fact_ids", []):
+                    self._conn.execute(
+                        "UPDATE facts SET superseded_by = ?, valid_until = ? WHERE fact_id = ?",
+                        (fid, ev["valid_from"], old_fid),
+                    )
+            elif op == "quarantine" and fid:
+                self._conn.execute(
+                    "UPDATE facts SET quarantined_at = ? WHERE fact_id = ?",
+                    (ev.get("quarantined_at", _iso(_utc_now())), fid),
+                )
+            elif op == "restore" and fid:
+                self._conn.execute("UPDATE facts SET quarantined_at = NULL WHERE fact_id = ?", (fid,))
+            elif op == "hard_delete" and fid:
+                self._conn.execute("DELETE FROM facts WHERE fact_id = ?", (fid,))
+
+        for auto in self.storage.iter_autobiography_entries():
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO autobiography (entry_id, level, title, summary, period_label, visibility, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    auto["entry_id"],
+                    auto["level"],
+                    auto["title"],
+                    auto["summary"],
+                    auto["period_label"],
+                    auto["visibility"],
+                    auto["created_at"],
+                ),
+            )
+
+        self._conn.commit()
+        self.rebuild_fts_index()
+        return restored
 
     def add_fact(
         self,
@@ -186,27 +332,78 @@ class MemoryStore:
         permission: MemoryPermission,
         visibility: Audience,
         assistant_caveat: Optional[str] = None,
+        attribute: Optional[str] = None,
+        attribute_value: Optional[str] = None,
+        contour: str = "personal",
+        source_file: Optional[str] = None,
+        mirror_to_journal: bool = True,
         valid_from: Optional[datetime] = None,
         valid_until: Optional[datetime] = None,
         supersedes_fact_id: Optional[str] = None,
     ) -> str:
         dt = valid_from or _utc_now()
+        iso_dt = _iso(dt)
         fact_id = f"fact_{uuid.uuid4().hex[:10]}"
-        subj_lemmas = " ".join(lemmatize_text(subject))
+        subj_lemmas = " ".join(sorted(set(lemmatize_text(subject))))
+        attr_norm = normalize_slot_name(attribute) if attribute else None
+
+        # Deterministic STALE ontology conflict resolution (<0.5 ms, 0 LLM calls)
+        # Never overwrites CANON_DOC (ADR-0032) or ANCHOR constraints (SC-17), and scopes by subject + contour!
+        superseded_ids: list[str] = []
+        subj_set = set(subj_lemmas.split())
+        if self.ontology is not None and origin == FactOrigin.OWNER_DIRECT and attr_norm:
+            rule = self.ontology.get_rule(attribute)
+            if rule is not None:
+                if rule.single_valued:
+                    old_rows = self._conn.execute(
+                        """
+                        SELECT fact_id FROM facts
+                        WHERE subject_lemmas = ? AND attribute_normalized = ?
+                          AND origin != 'canon_doc' AND shelf != 'anchor'
+                          AND contour = ? AND visibility = ?
+                          AND superseded_by IS NULL AND quarantined_at IS NULL
+                        """,
+                        (subj_lemmas, attr_norm, contour, visibility.value),
+                    ).fetchall()
+                    for r in old_rows:
+                        superseded_ids.append(str(r["fact_id"]))
+                if rule.normalized_invalidates and subj_set:
+                    inv_ph = ",".join("?" for _ in rule.normalized_invalidates)
+                    cand_rows = self._conn.execute(
+                        f"""
+                        SELECT fact_id, subject_lemmas FROM facts
+                        WHERE attribute_normalized IN ({inv_ph})
+                          AND origin != 'canon_doc' AND shelf != 'anchor'
+                          AND contour = ? AND visibility = ?
+                          AND superseded_by IS NULL AND quarantined_at IS NULL
+                        """,
+                        (*rule.normalized_invalidates, contour, visibility.value),
+                    ).fetchall()
+                    for r in cand_rows:
+                        if set(str(r["subject_lemmas"]).split()) & subj_set:
+                            superseded_ids.append(str(r["fact_id"]))
+
+        if supersedes_fact_id and supersedes_fact_id not in superseded_ids:
+            superseded_ids.append(supersedes_fact_id)
+
         self._conn.execute(
             """
             INSERT INTO facts (
-                fact_id, episode_id, subject, subject_lemmas, claim_summary, verbatim_span,
-                assistant_caveat, origin, memory_type, shelf, permission, visibility,
+                fact_id, episode_id, subject, subject_lemmas, attribute, attribute_normalized, attribute_value,
+                claim_summary, verbatim_span,
+                assistant_caveat, origin, memory_type, shelf, permission, visibility, contour, source_file,
                 valid_from, valid_until, superseded_by, quarantined_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)
             """,
             (
                 fact_id,
                 episode_id,
                 subject,
                 subj_lemmas,
+                attribute,
+                attr_norm,
+                attribute_value,
                 claim_summary,
                 verbatim_span,
                 assistant_caveat,
@@ -215,17 +412,62 @@ class MemoryStore:
                 shelf.value,
                 permission.value,
                 visibility.value,
-                _iso(dt),
+                contour,
+                source_file,
+                iso_dt,
                 _iso(valid_until) if valid_until else None,
             ),
         )
-        if supersedes_fact_id:
+        if superseded_ids:
+            sup_ph = ",".join("?" for _ in superseded_ids)
             self._conn.execute(
-                "UPDATE facts SET superseded_by = ?, valid_until = ? WHERE fact_id = ?",
-                (fact_id, _iso(dt), supersedes_fact_id),
+                f"UPDATE facts SET superseded_by = ?, valid_until = ? WHERE fact_id IN ({sup_ph})",
+                (fact_id, iso_dt, *superseded_ids),
             )
-        self._index_fact_fts(fact_id, subject, claim_summary, verbatim_span, assistant_caveat)
+        self._index_fact_fts(
+            fact_id,
+            subject,
+            claim_summary,
+            verbatim_span,
+            assistant_caveat,
+            attribute=attribute,
+            attribute_value=attribute_value,
+        )
         self._conn.commit()
+
+        if self.storage is not None and mirror_to_journal:
+            ep_row = self._conn.execute(
+                "SELECT speaker FROM episodes WHERE episode_id = ?", (episode_id,)
+            ).fetchone()
+            sp_name = str(ep_row["speaker"]) if ep_row else "owner"
+            self.storage.append_fact_event(
+                {
+                    "op": "insert",
+                    "fact_id": fact_id,
+                    "episode_id": episode_id,
+                    "subject": subject,
+                    "subject_lemmas": subj_lemmas,
+                    "attribute": attribute,
+                    "attribute_normalized": attr_norm,
+                    "attribute_value": attribute_value,
+                    "claim_summary": claim_summary,
+                    "verbatim_span": verbatim_span,
+                    "assistant_caveat": assistant_caveat,
+                    "origin": origin.value,
+                    "memory_type": memory_type.value,
+                    "shelf": shelf.value,
+                    "permission": permission.value,
+                    "visibility": visibility.value,
+                    "contour": contour,
+                    "source_file": source_file,
+                    "valid_from": iso_dt,
+                    "valid_until": _iso(valid_until) if valid_until else None,
+                    "superseded_by": None,
+                    "superseded_fact_ids": superseded_ids,
+                },
+                visibility=visibility,
+                speaker=sp_name,
+            )
         return fact_id
 
     def _index_fact_fts(
@@ -235,14 +477,18 @@ class MemoryStore:
         claim_summary: str,
         verbatim_span: str,
         assistant_caveat: Optional[str],
+        attribute: Optional[str] = None,
+        attribute_value: Optional[str] = None,
     ) -> None:
-        combined = f"{subject} {claim_summary} {verbatim_span} {assistant_caveat or ''}"
+        key_part = f"{subject} {attribute or ''}".strip()
+        entity_attr_keys = " ".join(lemmatize_text(key_part))
+        combined = f"{subject} {attribute or ''} {attribute_value or ''} {claim_summary} {verbatim_span} {assistant_caveat or ''}"
         lemmas = " ".join(lemmatize_text(combined))
         codes = " ".join(extract_codes(combined))
         self._conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
         self._conn.execute(
-            "INSERT INTO facts_fts (fact_id, lemmas, exact_codes, verbatim_span) VALUES (?, ?, ?, ?)",
-            (fact_id, lemmas, codes, verbatim_span),
+            "INSERT INTO facts_fts (fact_id, entity_attr_keys, lemmas, exact_codes, verbatim_span) VALUES (?, ?, ?, ?, ?)",
+            (fact_id, entity_attr_keys, lemmas, codes, verbatim_span),
         )
 
     def rebuild_fts_index(self) -> int:
@@ -250,14 +496,20 @@ class MemoryStore:
         self._conn.execute("DELETE FROM facts_fts;")
         rows = self._conn.execute(
             """
-            SELECT fact_id, subject, claim_summary, verbatim_span, assistant_caveat
+            SELECT fact_id, subject, attribute, attribute_value, claim_summary, verbatim_span, assistant_caveat
             FROM facts
             WHERE quarantined_at IS NULL
             """
         ).fetchall()
         for r in rows:
             self._index_fact_fts(
-                r["fact_id"], r["subject"], r["claim_summary"], r["verbatim_span"], r["assistant_caveat"]
+                r["fact_id"],
+                r["subject"],
+                r["claim_summary"],
+                r["verbatim_span"],
+                r["assistant_caveat"],
+                attribute=r["attribute"],
+                attribute_value=r["attribute_value"],
             )
         self._conn.commit()
         return len(rows)
@@ -265,6 +517,14 @@ class MemoryStore:
     def quarantine_fact(self, fact_id: str) -> bool:
         """Soft-hide a fact (recoverable quarantine), immediately purging it from FTS5."""
         now = _iso(_utc_now())
+        meta = self._conn.execute(
+            """
+            SELECT f.visibility, f.contour, e.speaker
+            FROM facts f JOIN episodes e ON e.episode_id = f.episode_id
+            WHERE f.fact_id = ? AND f.quarantined_at IS NULL
+            """,
+            (fact_id,),
+        ).fetchone()
         cur = self._conn.execute(
             "UPDATE facts SET quarantined_at = ? WHERE fact_id = ? AND quarantined_at IS NULL",
             (now, fact_id),
@@ -273,6 +533,12 @@ class MemoryStore:
         if cur.rowcount > 0:
             self.contour_version += 1
             self._conn.commit()
+            if self.storage is not None and meta is not None:
+                self.storage.append_fact_event(
+                    {"op": "quarantine", "fact_id": fact_id, "quarantined_at": now, "contour": meta["contour"]},
+                    visibility=Audience(meta["visibility"]),
+                    speaker=str(meta["speaker"]),
+                )
             return True
         self._conn.commit()
         return False
@@ -281,9 +547,10 @@ class MemoryStore:
         """Restore a soft-quarantined fact back into active memory and FTS5."""
         row = self._conn.execute(
             """
-            SELECT fact_id, subject, claim_summary, verbatim_span, assistant_caveat
-            FROM facts
-            WHERE fact_id = ? AND quarantined_at IS NOT NULL
+            SELECT f.fact_id, f.subject, f.attribute, f.attribute_value, f.claim_summary,
+                   f.verbatim_span, f.assistant_caveat, f.visibility, f.contour, e.speaker
+            FROM facts f JOIN episodes e ON e.episode_id = f.episode_id
+            WHERE f.fact_id = ? AND f.quarantined_at IS NOT NULL
             """,
             (fact_id,),
         ).fetchone()
@@ -291,21 +558,47 @@ class MemoryStore:
             return False
         self._conn.execute("UPDATE facts SET quarantined_at = NULL WHERE fact_id = ?", (fact_id,))
         self._index_fact_fts(
-            row["fact_id"], row["subject"], row["claim_summary"], row["verbatim_span"], row["assistant_caveat"]
+            row["fact_id"],
+            row["subject"],
+            row["claim_summary"],
+            row["verbatim_span"],
+            row["assistant_caveat"],
+            attribute=row["attribute"],
+            attribute_value=row["attribute_value"],
         )
         self.contour_version += 1
         self._conn.commit()
+        if self.storage is not None:
+            self.storage.append_fact_event(
+                {"op": "restore", "fact_id": fact_id, "contour": row["contour"]},
+                visibility=Audience(row["visibility"]),
+                speaker=str(row["speaker"]),
+            )
         return True
 
     def hard_delete_fact(self, fact_id: str, *, confirmed_by_owner: bool) -> bool:
         """Permanent deletion: strictly forbidden without explicit manual owner confirmation."""
         if not confirmed_by_owner:
             raise PermissionError("Permanent deletion requires explicit manual confirmation by owner.")
+        meta = self._conn.execute(
+            """
+            SELECT f.visibility, f.contour, e.speaker
+            FROM facts f JOIN episodes e ON e.episode_id = f.episode_id
+            WHERE f.fact_id = ?
+            """,
+            (fact_id,),
+        ).fetchone()
         self._conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fact_id,))
         cur = self._conn.execute("DELETE FROM facts WHERE fact_id = ?", (fact_id,))
         if cur.rowcount > 0:
             self.contour_version += 1
             self._conn.commit()
+            if self.storage is not None and meta is not None:
+                self.storage.append_fact_event(
+                    {"op": "hard_delete", "fact_id": fact_id, "contour": meta["contour"]},
+                    visibility=Audience(meta["visibility"]),
+                    speaker=str(meta["speaker"]),
+                )
             return True
         self._conn.commit()
         return False
@@ -358,14 +651,27 @@ class MemoryStore:
         if level not in {"life_period", "general_event", "milestone"}:
             raise ValueError(f"Unsupported autobiography level: {level}")
         eid = f"auto_{uuid.uuid4().hex[:10]}"
+        created = _iso(_utc_now())
         self._conn.execute(
             """
             INSERT INTO autobiography (entry_id, level, title, summary, period_label, visibility, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (eid, level, title, summary, period_label, visibility.value, _iso(_utc_now())),
+            (eid, level, title, summary, period_label, visibility.value, created),
         )
         self._conn.commit()
+        if self.storage is not None and visibility != Audience.GUEST:
+            self.storage.append_autobiography_entry(
+                {
+                    "entry_id": eid,
+                    "level": level,
+                    "title": title,
+                    "summary": summary,
+                    "period_label": period_label,
+                    "visibility": visibility.value,
+                    "created_at": created,
+                }
+            )
         return eid
 
     def list_autobiography(self, audience: Audience) -> list[dict[str, str]]:
@@ -472,6 +778,8 @@ class MemoryStore:
             quarantined_at=r["quarantined_at"],
             score=score,
             partial_neighbor=partial_neighbor,
+            attribute=r["attribute"],
+            attribute_value=r["attribute_value"],
         )
 
     def _search_raw_candidates(
@@ -500,6 +808,7 @@ class MemoryStore:
 
         if not include_history:
             where.append("f.superseded_by IS NULL")
+            where.append("f.shelf IN ('anchor', 'active')")
         if not include_retain_only:
             where.append("f.permission != ?")
             params.append(MemoryPermission.RETAIN_ONLY.value)
@@ -618,16 +927,58 @@ class MemoryStore:
             for c in candidates
         )
         status = RetrievalStatus.CONFLICT_OR_SUPERSEDED if has_conflict_or_history else RetrievalStatus.EXACT_MATCH
+
+        # OG-RAG greedy diversity cover: when not presenting conflicting alternatives,
+        # avoid burning multiple slots of the 3-5 voice budget on duplicate (subject, attribute) clones.
+        if status == RetrievalStatus.EXACT_MATCH:
+            deduped: list[FactRecord] = []
+            seen_slot_keys: set[tuple[str, str]] = set()
+            for c in candidates:
+                if c.attribute:
+                    slot_key = (
+                        " ".join(sorted(set(lemmatize_text(c.subject)))),
+                        normalize_slot_name(c.attribute),
+                    )
+                    if slot_key in seen_slot_keys:
+                        continue
+                    seen_slot_keys.add(slot_key)
+                deduped.append(c)
+            candidates = deduped
+
         return RetrievalResult(status=status, items=candidates[:eff_limit], depth=depth, elapsed_ms=elapsed)
+
+    def list_entity_facts(
+        self,
+        entity_query: str,
+        *,
+        audience: Audience = Audience.GUEST,
+    ) -> list[FactRecord]:
+        """Structured lookup of active facts covering all entity lemmas (`OaK` tool helper)."""
+        raw = self._search_raw_candidates(
+            query=entity_query,
+            audience=audience,
+            include_history=False,
+            include_retain_only=False,
+            limit=10,
+        )
+        req_entities = extract_entity_lemmas(entity_query)
+        if not req_entities:
+            return raw
+        out: list[FactRecord] = []
+        for item in raw:
+            subj_lemmas = set(lemmatize_text(item.subject))
+            if all(e in subj_lemmas for e in req_entities):
+                out.append(item)
+        return out
 
     def retrieve_for_tool_call(
         self,
         query: str,
         *,
-        audience: Audience = Audience.OWNER,
+        audience: Audience = Audience.GUEST,
         limit: int = 5,
     ) -> list[FactRecord]:
-        """Typed Memory -> Tools barrier (respects audience visibility; blocks preferences & autobiography)."""
+        """Typed Memory -> Tools barrier (fail-closed default GUEST; blocks preferences & autobiography)."""
         return self._search_raw_candidates(
             query=query,
             audience=audience,
@@ -636,3 +987,145 @@ class MemoryStore:
             allowed_memory_types={MemoryType.PROJECT_CONSTRAINT, MemoryType.FACT},
             limit=min(limit, 5),
         )
+
+    def is_source_up_to_date(self, file_path: str, sha256: str) -> bool:
+        row = self._conn.execute(
+            "SELECT sha256 FROM ingested_sources WHERE file_path = ?",
+            (file_path,),
+        ).fetchone()
+        return row is not None and row["sha256"] == sha256
+
+    def mark_source_ingested(self, file_path: str, sha256: str) -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO ingested_sources (file_path, sha256, ingested_at) VALUES (?, ?, ?)",
+            (file_path, sha256, _iso(_utc_now())),
+        )
+        self._conn.commit()
+
+    def archive_old_routine_facts(self, *, older_than: datetime) -> int:
+        """Demote aged routine ACTIVE facts to ARCHIVE, preserving ANCHOR and PROJECT_CONSTRAINT."""
+        cur = self._conn.execute(
+            """
+            UPDATE facts
+            SET shelf = ?
+            WHERE shelf = ?
+              AND memory_type IN (?, ?)
+              AND origin != ?
+              AND valid_from < ?
+              AND superseded_by IS NULL
+              AND quarantined_at IS NULL
+            """,
+            (
+                MemoryShelf.ARCHIVE.value,
+                MemoryShelf.ACTIVE.value,
+                MemoryType.FACT.value,
+                MemoryType.PROSPECTIVE.value,
+                FactOrigin.CANON_DOC.value,
+                _iso(older_than),
+            ),
+        )
+        self._conn.commit()
+        return int(cur.rowcount)
+
+    def detect_oral_vs_canon_conflicts(self) -> list[dict[str, str]]:
+        """Find active discrepancies where an oral decision differs from an ingested project canon fact."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                o.subject AS subject,
+                o.attribute AS attribute,
+                o.attribute_value AS oral_value,
+                c.attribute_value AS canon_value
+            FROM facts o
+            JOIN facts c
+              ON o.subject_lemmas = c.subject_lemmas
+             AND o.attribute_normalized = c.attribute_normalized
+            WHERE o.origin = ?
+              AND c.origin = ?
+              AND o.attribute_normalized IS NOT NULL
+              AND o.attribute_value IS NOT NULL
+              AND c.attribute_value IS NOT NULL
+              AND lower(trim(o.attribute_value)) != lower(trim(c.attribute_value))
+              AND o.superseded_by IS NULL AND o.quarantined_at IS NULL
+              AND c.superseded_by IS NULL AND c.quarantined_at IS NULL
+            """,
+            (FactOrigin.OWNER_DIRECT.value, FactOrigin.CANON_DOC.value),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def backup_to_file(self, dest_path: str | Path) -> None:
+        """Consistent online SQLite backup safe under WAL mode."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(str(dest)) as bkp_conn:
+            self._conn.backup(bkp_conn)
+
+    def supersede_canon_facts_for_source(self, source_file: str) -> int:
+        """Close previous CANON_DOC facts extracted from `source_file` before re-ingesting updated doc."""
+        now = _iso(_utc_now())
+        rows = self._conn.execute(
+            """
+            SELECT fact_id FROM facts
+            WHERE origin = ? AND source_file = ? AND superseded_by IS NULL
+            """,
+            (FactOrigin.CANON_DOC.value, source_file),
+        ).fetchall()
+        for r in rows:
+            self._conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (r["fact_id"],))
+        cur = self._conn.execute(
+            """
+            UPDATE facts SET superseded_by = 'canon_refresh', valid_until = ?
+            WHERE origin = ? AND source_file = ? AND superseded_by IS NULL
+            """,
+            (now, FactOrigin.CANON_DOC.value, source_file),
+        )
+        self._conn.commit()
+        return int(cur.rowcount)
+
+    def purge_inner_circle_person(self, name: str) -> bool:
+        """Cascade purge of an inner-circle person from SQLite, FTS5, and physical journal files."""
+        norm = name.strip()
+        ep_rows = self._conn.execute(
+            "SELECT episode_id FROM episodes WHERE lower(speaker) = lower(?) AND visibility = ?",
+            (norm, Audience.INNER_CIRCLE.value),
+        ).fetchall()
+        ep_ids = [r["episode_id"] for r in ep_rows]
+        if ep_ids:
+            ph = ",".join("?" for _ in ep_ids)
+            fact_rows = self._conn.execute(
+                f"SELECT fact_id FROM facts WHERE episode_id IN ({ph})", ep_ids
+            ).fetchall()
+            for fr in fact_rows:
+                self._conn.execute("DELETE FROM facts_fts WHERE fact_id = ?", (fr["fact_id"],))
+            self._conn.execute(f"DELETE FROM facts WHERE episode_id IN ({ph})", ep_ids)
+            self._conn.execute(f"DELETE FROM episodes WHERE episode_id IN ({ph})", ep_ids)
+
+        cur_p = self._conn.execute(
+            "DELETE FROM inner_circle_people WHERE lower(name) = lower(?)", (norm,)
+        )
+        self.contour_version += 1
+        self._conn.commit()
+
+        files_removed = False
+        if self.storage is not None:
+            files_removed = self.storage.purge_inner_circle_person_files(norm)
+        return bool(ep_ids or cur_p.rowcount > 0 or files_removed)
+
+    def link_similar_names(self, person_a: str, person_b: str, note: str = "") -> None:
+        """Record a non-merging SIMILAR_NAME edge (SC-22 namesake disambiguation)."""
+        a, b = sorted([person_a.strip(), person_b.strip()])
+        if not a or a == b:
+            return
+        self._conn.execute(
+            "INSERT OR REPLACE INTO similar_names (person_a, person_b, note) VALUES (?, ?, ?)",
+            (a, b, note.strip()),
+        )
+        self._conn.commit()
+
+    def get_similar_names(self, person_id_or_name: str) -> list[dict[str, str]]:
+        target = person_id_or_name.strip()
+        rows = self._conn.execute(
+            "SELECT person_a, person_b, note FROM similar_names WHERE person_a = ? OR person_b = ?",
+            (target, target),
+        ).fetchall()
+        return [dict(r) for r in rows]

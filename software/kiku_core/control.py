@@ -269,6 +269,23 @@ class ControlPlane:
                 record_allowed=False,
             )
 
+        if low_no_wake in {
+            "почему ты так ответил",
+            "почему так ответил",
+            "рентген ответа",
+            "разбор последнего ответа",
+        }:
+            if speaker_role != SpeakerRole.OWNER or self.audience == Audience.GUEST:
+                return InterceptResult(
+                    action=InterceptAction.DENIED,
+                    message="Технический слепок доступен только владельцу вне гостевого режима.",
+                    record_allowed=False,
+                )
+            return InterceptResult(
+                action=InterceptAction.EXPLAIN_LAST_TURN,
+                record_allowed=False,
+            )
+
         return InterceptResult(
             action=InterceptAction.PASS_THROUGH,
             record_allowed=self.can_write(speaker_role),

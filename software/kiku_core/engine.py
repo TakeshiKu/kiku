@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 import urllib.request
+from datetime import datetime, timezone
 from typing import Optional, Protocol
 
 from .body import BodyManifest
@@ -23,8 +25,11 @@ from .models import (
     SearchDepth,
     SpeakerRole,
     TurnResult,
+    TurnTrace,
 )
 from .persona import ContextAssembler
+from .router import ModelRouter, ModelTier, RoutingDecision
+from .session import ActiveConversationThread, split_spoken_and_visual
 
 ALLOWED_PROACTIVE_EVENTS = frozenset({"server_alert", "agent_waiting", "owner_timer"})
 
@@ -168,17 +173,25 @@ class KikuDialogEngine:
         *,
         store: MemoryStore,
         control: ControlPlane,
-        provider: LLMProvider,
+        provider: Optional[LLMProvider] = None,
+        router: Optional[ModelRouter] = None,
         assembler: Optional[ContextAssembler] = None,
         body: Optional[BodyManifest] = None,
+        active_thread: Optional[ActiveConversationThread] = None,
     ) -> None:
+        if provider is None and router is None:
+            raise ValueError("KikuDialogEngine requires either `provider` or `router`.")
         if body is not None:
             body.validate()
         self.store = store
         self.control = control
         self.provider = provider
+        self.router = router
         self.assembler = assembler or ContextAssembler()
         self.body = body
+        self.active_thread = active_thread or ActiveConversationThread()
+        self.last_trace: Optional[TurnTrace] = None
+        self._last_contour_version: int = self.store.contour_version
 
     def attach_body(self, body: Optional[BodyManifest]) -> None:
         """Hot-swap the active physical shell without restarting or mutating core memory/persona."""
@@ -203,7 +216,14 @@ class KikuDialogEngine:
                 stress_signal=(event_type == "server_alert"),
                 body=self.body,
             )
-            reply, _ = self.provider.generate(context)
+            if self.router is not None:
+                reply, _, _ = self.router.dispatch(
+                    context, presence_mode=self.control.presence_mode
+                )
+            elif self.provider is not None:
+                reply, _ = self.provider.generate(context)
+            else:
+                reply = ""
             return reply
         finally:
             self.control.set_operational_state(OperationalState.CALM)
@@ -214,29 +234,55 @@ class KikuDialogEngine:
         *,
         speaker_role: SpeakerRole = SpeakerRole.OWNER,
         speaker_name: Optional[str] = None,
+        channel: str = "desk_voice",
+        contour: str = "personal",
         evaluative_query: bool = False,
         include_history: bool = False,
         depth: SearchDepth = SearchDepth.FAST,
         stress_signal: bool = False,
+        force_deep: bool = False,
         source_is_external_untrusted: bool = False,
+        now: Optional[datetime] = None,
     ) -> TurnResult:
+        t0 = time.perf_counter()
+        if self.store.contour_version != self._last_contour_version:
+            self.active_thread.invalidate_all()
+            self._last_contour_version = self.store.contour_version
+        # Save flag BEFORE process_input consumes or modifies state
+        suppress_was_armed = self.control._suppress_next_write
+
         # 1. Pre-LLM deterministic ControlPlane intercept
         intercept = self.control.process_input(user_message, speaker_role=speaker_role)
 
+        if intercept.action == InterceptAction.EXPLAIN_LAST_TURN:
+            msg = (
+                self.last_trace.format_xray()
+                if self.last_trace is not None
+                else "В этой сессии ещё не было модельных ответов для разбора."
+            )
+            return TurnResult(reply=msg, spoken_reply=msg, intercept=intercept, trace=self.last_trace)
+
         if intercept.action == InterceptAction.QUARANTINE_FACT:
             qres = self.store.quarantine_by_query(intercept.target_query or "")
-            return TurnResult(reply=qres.message, intercept=intercept, quarantine_result=qres)
+            if qres.quarantined_fact_id is not None:
+                # ADR-0032 §4: quarantining/deleting immediately flushes hot conversation window
+                self.active_thread.invalidate_all()
+                self._last_contour_version = self.store.contour_version
+            return TurnResult(reply=qres.message, spoken_reply=qres.message, intercept=intercept, quarantine_result=qres)
 
         if intercept.action == InterceptAction.REPAIR_MISS:
             if self.control.can_log_failure(speaker_role=speaker_role):
                 self.store.log_failure_event("repair_miss", user_message)
-            return TurnResult(reply=intercept.message, intercept=intercept)
+            return TurnResult(reply=intercept.message, spoken_reply=intercept.message, intercept=intercept)
 
         if intercept.action != InterceptAction.PASS_THROUGH:
-            return TurnResult(reply=intercept.message, intercept=intercept)
+            if intercept.action == InterceptAction.SWITCH_MODE and self.control.presence_mode == PresenceMode.OFF:
+                self.active_thread.invalidate_all()
+            return TurnResult(reply=intercept.message, spoken_reply=intercept.message, intercept=intercept)
 
         if self.control.presence_mode == PresenceMode.OFF:
-            return TurnResult(reply="", intercept=intercept)
+            self.active_thread.invalidate_all()
+            return TurnResult(reply="", spoken_reply="", intercept=intercept)
 
         try:
             # 2. Deterministic memory retrieval under strict visibility
@@ -255,6 +301,13 @@ class KikuDialogEngine:
                     speaker_name, audience=self.control.audience
                 )
 
+            recent_block = self.active_thread.format_recent(
+                audience=self.control.audience,
+                presence_mode=self.control.presence_mode,
+                speaker_name=speaker_name,
+                now=now,
+            )
+
             # 3. Cache-stable context assembly with forced persona re-injection
             context = self.assembler.build(
                 user_message=user_message,
@@ -263,10 +316,29 @@ class KikuDialogEngine:
                 stress_signal=stress_signal,
                 active_person=active_person,
                 body=self.body,
+                recent_thread_block=recent_block,
+                now=now,
             )
 
-            # 4. Single-step model generation
-            reply, draft_facts = self.provider.generate(context)
+            # 4. Provider-neutral model generation (via 4-tier ModelRouter or direct LLMProvider)
+            if self.router is not None:
+                reply, draft_facts, route_dec = self.router.dispatch(
+                    context,
+                    presence_mode=self.control.presence_mode,
+                    force_deep=force_deep,
+                    now=now,
+                )
+            elif self.provider is not None:
+                reply, draft_facts = self.provider.generate(context)
+                route_dec = RoutingDecision(tier=ModelTier.FAST, reason="direct_provider")
+            else:
+                raise RuntimeError("No provider configured.")
+
+            spoken_reply, visual_card = split_spoken_and_visual(
+                reply,
+                channel=channel,
+                presence_mode=self.control.presence_mode,
+            )
 
             # 5. Code-enforced write gate (LLM can NEVER override can_write, origin, or visibility)
             wrote_episode_id: Optional[str] = None
@@ -277,6 +349,8 @@ class KikuDialogEngine:
                         verbatim_text=user_message,
                         speaker=speaker_name or speaker_role.value,
                         visibility=vis,
+                        occurred_at=now,
+                        contour=contour,
                     )
                     if source_is_external_untrusted:
                         enforced_origin = FactOrigin.EXTERNAL_UNTRUSTED
@@ -297,13 +371,51 @@ class KikuDialogEngine:
                                 permission=df.permission,
                                 visibility=vis,
                                 assistant_caveat=df.assistant_caveat,
+                                attribute=df.attribute,
+                                attribute_value=df.attribute_value,
+                                contour=contour,
+                                valid_from=now,
                             )
+
+            # 6. Update cross-channel hot thread (skipped if OFF, GUEST, or no-record armed)
+            if not suppress_was_armed and self.control.audience != Audience.GUEST:
+                self.active_thread.record_exchange(
+                    audience=self.control.audience,
+                    presence_mode=self.control.presence_mode,
+                    channel=channel,
+                    user_message=user_message,
+                    spoken_reply=spoken_reply,
+                    speaker_name=speaker_name,
+                    now=now,
+                )
+
+            elapsed_total = (time.perf_counter() - t0) * 1000.0
+            dt_now = now or datetime.now(timezone.utc)
+            trace = TurnTrace(
+                timestamp=dt_now.isoformat(),
+                channel=channel,
+                presence_mode=self.control.presence_mode.value,
+                audience=self.control.audience.value,
+                selected_tier=route_dec.tier.value,
+                routing_reason=route_dec.reason,
+                budget_capped=route_dec.budget_capped,
+                degraded_offline=route_dec.degraded_offline,
+                remaining_deep_calls=route_dec.remaining_deep_calls,
+                remaining_deep_tokens=route_dec.remaining_deep_tokens,
+                retrieval_status=retrieval.status.value,
+                retrieved_fact_ids=tuple(i.fact_id for i in retrieval.items),
+                elapsed_ms=elapsed_total,
+            )
+            self.last_trace = trace
 
             return TurnResult(
                 reply=reply,
+                spoken_reply=spoken_reply,
+                visual_card=visual_card,
                 intercept=intercept,
                 context=context,
                 wrote_episode_id=wrote_episode_id,
+                trace=trace,
             )
         finally:
             self.control.consume_write_suppression()
