@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import urllib.request
 from typing import Optional, Protocol
 
+from .body import BodyManifest
 from .control import ControlPlane
 from .memory import MemoryStore
 from .models import (
@@ -112,6 +114,52 @@ class OpenAICompatProvider:
         return text, []
 
 
+class GeminiCLIProvider:
+    """Provider adapter calling the sanctioned local `gemini-api` CLI (no direct credential handling)."""
+
+    def __init__(
+        self,
+        model: str = "gemini-3.8-flash",
+        timeout_s: float = 45.0,
+    ) -> None:
+        self.model = model
+        self.timeout_s = timeout_s
+
+    def generate(self, context: AssembledContext) -> tuple[str, list[DraftFact]]:
+        system_prompt = f"{context.static_system}\n\n{context.dynamic_tail}"
+        cmd = [
+            "gemini-api",
+            "generate",
+            context.user_message,
+            "-m",
+            self.model,
+            "--system",
+            system_prompt,
+            "--stream=false",
+            "-o",
+            "json",
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=self.timeout_s,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"gemini-api failed (rc={proc.returncode}): {err}")
+        data = json.loads(proc.stdout)
+        chunks: list[str] = []
+        for step in data.get("steps", []):
+            if step.get("type") == "model_output":
+                for part in step.get("content", []):
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        chunks.append(part.get("text", ""))
+        text = "".join(chunks).strip()
+        return text, []
+
+
 class KikuDialogEngine:
     """Single-step deterministic dialog pipeline wrapping ControlPlane -> MemoryStore -> ContextAssembler -> LLM."""
 
@@ -122,11 +170,21 @@ class KikuDialogEngine:
         control: ControlPlane,
         provider: LLMProvider,
         assembler: Optional[ContextAssembler] = None,
+        body: Optional[BodyManifest] = None,
     ) -> None:
+        if body is not None:
+            body.validate()
         self.store = store
         self.control = control
         self.provider = provider
         self.assembler = assembler or ContextAssembler()
+        self.body = body
+
+    def attach_body(self, body: Optional[BodyManifest]) -> None:
+        """Hot-swap the active physical shell without restarting or mutating core memory/persona."""
+        if body is not None:
+            body.validate()
+        self.body = body
 
     def handle_proactive_event(self, event_type: str, summary: str) -> Optional[str]:
         """Code-gated proactive entry point: zero LLM calls unless toggle, mode, and whitelist allow."""
@@ -143,6 +201,7 @@ class KikuDialogEngine:
                 control=self.control,
                 retrieval=RetrievalResult(status=RetrievalStatus.EXACT_MATCH, items=[]),
                 stress_signal=(event_type == "server_alert"),
+                body=self.body,
             )
             reply, _ = self.provider.generate(context)
             return reply
@@ -203,6 +262,7 @@ class KikuDialogEngine:
                 retrieval=retrieval,
                 stress_signal=stress_signal,
                 active_person=active_person,
+                body=self.body,
             )
 
             # 4. Single-step model generation

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from .control import ControlPlane
 from .models import (
@@ -14,6 +14,9 @@ from .models import (
     RetrievalResult,
     RetrievalStatus,
 )
+
+if TYPE_CHECKING:
+    from .body import BodyManifest
 
 # Compact (<300 tokens) immutable persona prefixes, re-injected on EVERY call against Latent Identity Reversion.
 WORK_KIKU_SPEC = (
@@ -47,6 +50,7 @@ class ContextAssembler:
         retrieval: RetrievalResult,
         stress_signal: bool = False,
         active_person: Optional[InnerCirclePerson] = None,
+        body: Optional["BodyManifest"] = None,
         now: Optional[datetime] = None,
     ) -> AssembledContext:
         if control.audience in {Audience.GUEST, Audience.INNER_CIRCLE}:
@@ -77,6 +81,14 @@ class ContextAssembler:
             tail_lines.append(
                 f"Собеседник из Своего круга: {active_person.name} ({active_person.relation}). "
                 f"Общие темы: {active_person.shared_notes}."
+            )
+
+        if body is not None:
+            tail_lines.append(
+                body.summarize_for_prompt(
+                    presence_mode=control.presence_mode,
+                    audience=control.audience,
+                )
             )
 
         # Retrieval status guardrails (metacognition)
